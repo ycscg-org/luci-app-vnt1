@@ -12,7 +12,11 @@
 # 判定方式（由 /etc/config/vnt1 中的 wd_method 决定）：
 #   status  : 读取 `vnt-cli --info` 的 "Connection status"，非 Connected 即视为掉线（推荐）
 #   ping    : ping 指定目标（默认虚拟网关），全部不可达视为掉线
+#             可设 ping 包数与超时；若外网本身不可达则跳过本轮，不重启
 #   both    : 二者任一异常即视为掉线
+#
+# 说明：原插件的“通断检测”（check / checkip / checktime）已并入本看门狗，
+#       等价于 ping 方式，并额外具备阈值、冷却与指数退避等可调参数。
 #
 # 为避免误判，连续失败次数达到 wd_threshold 才执行重启。
 #
@@ -90,6 +94,19 @@ while true; do
 	method="$(uci -q get vnt1.@vnt-cli[0].wd_method)"
 	[ -z "$method" ] && method=status
 
+	# ping 检测参数（原“通断检测”合并进来后新增）
+	ping_count="$(uci -q get vnt1.@vnt-cli[0].wd_ping_count)"
+	case "$ping_count" in ''|*[!0-9]*) ping_count=2 ;; esac
+	[ "$ping_count" -lt 1 ] && ping_count=1
+
+	ping_timeout="$(uci -q get vnt1.@vnt-cli[0].wd_ping_timeout)"
+	case "$ping_timeout" in ''|*[!0-9]*) ping_timeout=4 ;; esac
+	[ "$ping_timeout" -lt 1 ] && ping_timeout=1
+
+	# 外网不可达时跳过本轮；未配置时也按开启处理
+	ping_netcheck="$(uci -q get vnt1.@vnt-cli[0].wd_ping_netcheck)"
+	case "$ping_netcheck" in ''|1) ping_netcheck=1 ;; *) ping_netcheck=0 ;; esac
+
 	threshold="$(uci -q get vnt1.@vnt-cli[0].wd_threshold)"
 	case "$threshold" in ''|*[!0-9]*) threshold=2 ;; esac
 	[ "$threshold" -lt 1 ] && threshold=1
@@ -112,7 +129,9 @@ while true; do
 	fi
 
 	bad=0
+	skip=0
 	detail=""
+	skip_detail=""
 	info=""
 
 	# ---- 方式一：连接状态检测 ----
@@ -128,7 +147,7 @@ while true; do
 		fi
 	fi
 
-	# ---- 方式二：ping 连通性检测 ----
+	# ---- 方式二：ping 连通性检测（原“通断检测”升级为此方式） ----
 	if [ "$method" = "ping" ] || [ "$method" = "both" ]; then
 		targets="$(uci -q show vnt1.@vnt-cli[0].wd_target 2>/dev/null | awk -F"'" '{print $2}' | tr '\n' ' ')"
 		if [ -z "$targets" ]; then
@@ -139,12 +158,25 @@ while true; do
 		fi
 		pok=0
 		for ip in $targets; do
-			ping -c 2 -w 4 "$ip" >/dev/null 2>&1 && { pok=1; break; }
+			ping -c "$ping_count" -w "$ping_timeout" "$ip" >/dev/null 2>&1 && { pok=1; break; }
 		done
 		if [ "$pok" = "0" ]; then
-			bad=1
-			detail="${detail} ping不可达:${targets}"
+			# 目标全部不可达：先确认外网是否也不可达。
+			# 外网都不通多半是本机断网，这时重启客户端没有意义，跳过本轮。
+			if [ "$ping_netcheck" = "1" ] && ! ping -c 1 -w "$ping_timeout" 223.5.5.5 >/dev/null 2>&1; then
+				skip=1
+				skip_detail="外网不可达，跳过本轮 ping 判定"
+			else
+				bad=1
+				detail="${detail} ping不可达:${targets}"
+			fi
 		fi
+	fi
+
+	# 因外网中断而整轮跳过：既不计失败也不清零，保持原有节奏等下一轮
+	if [ "$skip" = "1" ] && [ "$bad" = "0" ]; then
+		log "本轮检测跳过：${skip_detail}（目标:${targets}）"
+		continue
 	fi
 
 	if [ "$bad" = "1" ]; then

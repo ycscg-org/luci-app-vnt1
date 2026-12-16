@@ -21,6 +21,9 @@ config vnt-cli
 	option wd_cooldown '30'
 	option wd_backoff '1'
 	option wd_interval_max '960'
+	option wd_ping_count '2'
+	option wd_ping_timeout '4'
+	option wd_ping_netcheck '1'
 config vnts
 	option enabled '0'
 	option server_port '29872'

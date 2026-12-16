@@ -114,7 +114,7 @@ start_vntcli() {
                 ps | grep 'vnt-cli' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
                 ps | grep 'vnt-cli' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
 		local token mode ipaddr mtu desvice_id localadd log comp local_dev
-		local peeradd desvice_name vntshost stunhost checkip mapping disable_stats
+		local peeradd desvice_name vntshost stunhost mapping disable_stats
 		local punch client_port key forward serverw vntdns allow_wg
 		local finger relay first_latency tunname passmode
 		config_get token "$cfg" 'token'
@@ -142,7 +142,6 @@ start_vntcli() {
                 config_get_bool log "$cfg" 'log' '0'
                 config_get_bool disable_stats "$cfg" 'disable_stats' '0'
                 config_get_bool allow_wg "$cfg" 'allow_wg' '0'
-                config_get checkip "$cfg" 'checkip'
                 config_get comp "$cfg" 'comp'
                 config_get mapping "$cfg" 'mapping'
                if [ "$log" = "1" ] ;then
@@ -348,54 +347,16 @@ EOF
                 [ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1
 		[ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
 		[ "$forward" = "0" ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-                [ ! -z "$checkip" ] && check
                 echo `date +%s` > /tmp/vnt1_time
                 
 }
 
-check () {
-if [ ! -z "$checkip" ] ; then
-  echo ' ' >/tmp/vnt1_check
-  cat > /tmp/vnt1_check<<'EOF'
-#!/bin/sh
-time="$(($(uci -q get vnt1.@vnt-cli[0].checktime) * 60))"
-  if [ -z "$time" ] ;then
-     time=120
-     uci -q set vnt1.@vnt-cli[0].checktime=2
-     uci commit vnt1
-  fi 
-while true; do
-  if [ "$(uci -q get vnt1.@vnt-cli[0].enabled)" = "1" ] ; then
-    /bin/ping -c 3 223.5.5.5 -w 5 >/dev/null 2>&1
-    if [ "$?" == "0" ]; then
-        if [ ! -z "$(uci -q get vnt1.@vnt-cli[0].checkip)" ] ; then
-           online=""
-           for ip in $(uci -q get vnt1.@vnt-cli[0].checkip); do
-           ms=`echo $(/bin/ping -4 $ip -c 2 -w 4 -q) | awk -F '/' '{print $4}'`
-           [ ! -z "$ms" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 通断检测：${ip} 延迟：${ms}ms " >>/tmp/vnt1-cli.log && online=1
-           [ -z "$ms" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 通断检测：${ip} 网络中断 " >>/tmp/vnt1-cli.log
-           done     
-           [ "$online" != "1" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 通断检测：$(uci -q get vnt1.@vnt-cli[0].checkip) 所有指定IP皆无法ping通,重新启动程序！ " >>/tmp/vnt1-cli.log && /etc/init.d/vnt1 restart
-        fi
-     else
-        echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 通断检测：检测到互联网未能成功访问，跳过检测 " >>/tmp/vnt1-cli.log
-    fi
- else
- echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 通断检测：程序已关闭，退出检测 " >>/tmp/vnt1-cli.log
- /etc/init.d/vnt1 restart
- break
- fi
-sleep $((time))
-[ "$(du -k /log/vnt1-cli.log | cut -f1)" = "1000" ] && echo " " >/tmp/vnt1-cli.log
-done
-EOF
-  chmod +x /tmp/vnt1_check
-  procd_open_instance
-  procd_set_param respawn
-  procd_set_param command /tmp/vnt1_check
-  procd_close_instance
-fi
-}
+# ---------------------------------------------------------------------------
+# 原插件的“通断检测”（check / checkip / checktime）已合并进看门狗：
+# ping 检测现在由 /usr/bin/vnt1-watchdog 负责，并额外支持连续失败阈值、
+# 重启后冷却、指数退避、外网不可达跳过等设置。
+# 旧配置由 migrate_check_to_watchdog() 自动迁移，见 start_service。
+# ---------------------------------------------------------------------------
 
 start_watchdog() {
 	local cfg="$1"
@@ -405,7 +366,7 @@ start_watchdog() {
 	config_get_bool wd "$cfg" 'watchdog' '0'
 	[ "$wd" = "1" ] || return 1
 	pgrep -f vnt1-watchdog | xargs kill -9 >/dev/null 2>&1
-	echo "$(date '+%Y-%m-%d %H:%M:%S') vnt1-watchdog : 看门狗已启用，将定时检测 vnt-cli 连接状态并在掉线时自动重连" >>/tmp/vnt1-cli.log
+	echo "$(date '+%Y-%m-%d %H:%M:%S') vnt1-watchdog : 看门狗已启用，将定时检测 vnt-cli 连接状态并在掉线时自动重连（已合并原“通断检测”）" >>/tmp/vnt1-cli.log
 	procd_open_instance "vnt1-watchdog"
 	procd_set_param command /usr/bin/vnt1-watchdog
 	procd_set_param respawn
@@ -622,6 +583,7 @@ stop_cli() {
                 local cfg="$1"
                 pgrep -f vnt1_check | xargs kill -9 >/dev/null 2>&1
                 pgrep -f vnt1-watchdog | xargs kill -9 >/dev/null 2>&1
+                rm -f /tmp/vnt1_check
                 ps | grep 'vnt-cli' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
                 ps | grep 'vnt-cli' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
                 uci -q delete network.VNT
@@ -649,8 +611,44 @@ stop_vnts() {
                 echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 停止运行" >>/tmp/vnt1s.log
 }
 
+# 老版本的“通断检测”（check / checkip / checktime）已合并进看门狗，
+# 这里做一次性迁移：检测 IP 搬进 wd_target，间隔（分钟）折算成秒写进 wd_interval；
+# 迁移完删除 check，条件不再成立，因此只会执行一次。
+migrate_check_to_watchdog() {
+	[ "$(uci -q get vnt1.@vnt-cli[0].check)" = "1" ] || return 0
+	local old_ips old_time old_sec cur
+	old_ips="$(uci -q show vnt1.@vnt-cli[0].checkip 2>/dev/null | awk -F"'" '{print $2}' | tr '\n' ' ')"
+	old_time="$(uci -q get vnt1.@vnt-cli[0].checktime)"
+	case "$old_time" in ''|*[!0-9]*) old_time=2 ;; esac
+	old_sec=$((old_time * 60))
+	[ "$old_sec" -lt 10 ] && old_sec=10
+	cur="$(uci -q show vnt1.@vnt-cli[0].wd_target 2>/dev/null | awk -F"'" '{print $2}' | tr '\n' ' ')"
+	if [ -z "$cur" ] && [ -n "$old_ips" ]; then
+		for ip in $old_ips; do
+			uci -q add_list vnt1.@vnt-cli[0].wd_target="$ip"
+		done
+		[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_method)" ] && uci -q set vnt1.@vnt-cli[0].wd_method='both'
+	fi
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_interval)" ] && uci -q set vnt1.@vnt-cli[0].wd_interval="$old_sec"
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_threshold)" ] && uci -q set vnt1.@vnt-cli[0].wd_threshold='2'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_cooldown)" ] && uci -q set vnt1.@vnt-cli[0].wd_cooldown='30'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_backoff)" ] && uci -q set vnt1.@vnt-cli[0].wd_backoff='1'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_interval_max)" ] && uci -q set vnt1.@vnt-cli[0].wd_interval_max='960'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_ping_count)" ] && uci -q set vnt1.@vnt-cli[0].wd_ping_count='2'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_ping_timeout)" ] && uci -q set vnt1.@vnt-cli[0].wd_ping_timeout='4'
+	[ -z "$(uci -q get vnt1.@vnt-cli[0].wd_ping_netcheck)" ] && uci -q set vnt1.@vnt-cli[0].wd_ping_netcheck='1'
+	uci -q set vnt1.@vnt-cli[0].watchdog='1'
+	uci -q delete vnt1.@vnt-cli[0].check
+	uci -q delete vnt1.@vnt-cli[0].checkip
+	uci -q delete vnt1.@vnt-cli[0].checktime
+	uci -q commit vnt1
+	config_load 'vnt1'
+	echo "$(date '+%Y-%m-%d %H:%M:%S') vnt1-watchdog : 检测到旧版“通断检测”配置，已自动迁移到看门狗（检测IP：${old_ips:-无}；间隔：${old_sec}s）" >>/tmp/vnt1-cli.log
+}
+
 start_service() {
 	config_load 'vnt1'
+	migrate_check_to_watchdog
 	cputype=$(uname -ms | tr ' ' '_' | tr '[A-Z]' '[a-z]')
         [ -n "$(echo $cputype | grep -E "linux.*armv.*")" ] && cpucore="arm"
         [ -n "$(echo $cputype | grep -E "linux.*armv7.*")" ] && [ -n "$(cat /proc/cpuinfo | grep vfp)" ] && cpucore="armv7"

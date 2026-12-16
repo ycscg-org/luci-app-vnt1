@@ -8,7 +8,8 @@ include $(TOPDIR)/rules.mk
 
 PKG_VERSION:=1.2.16
 # 1.2.16-1 -> 1.2.16-2：修复页面“当前版本”被空缓存占住不显示的问题
-PKG_RELEASE:=2
+# 1.2.16-2 -> 1.2.16-3：原“通断检测”并入看门狗（参数更全），旧配置自动迁移
+PKG_RELEASE:=3
 
 LUCI_TITLE:=LuCI support for vnt (with watchdog)
 LUCI_DEPENDS:=+kmod-tun +luci-compat

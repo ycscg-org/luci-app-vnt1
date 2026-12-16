@@ -224,28 +224,15 @@ vnt_forward:value("wanfwvnt", translate("允许从广域网 wan 到虚拟网络 
 vnt_forward.default = "vntfwlan vntfwwan lanfwvnt"
 vnt_forward.rmempty = true
 
-check = s:taboption("privacy",Flag, "check", translate("通断检测"),
-        translate("开启通断检测后，可以指定对端的设备IP，当所有指定的IP都ping不通时将会重启vnt程序"))
-
-checkip=s:taboption("privacy",DynamicList,"checkip",translate("检测IP"),
-        translate("确保这里的对端设备IP地址填写正确且可访问，若填写错误将会导致无法ping通，程序反复重启"))
-checkip.rmempty = true
-checkip.datatype = "ip4addr"
-checkip:depends("check", "1")
-
-checktime = s:taboption("privacy",ListValue, "checktime", translate("间隔时间 (分钟)"),
-        translate("检测间隔的时间，每隔多久检测指定的IP通断一次"))
-for s=1,60 do
-checktime:value(s)
-end
-checktime:depends("check", "1")
-
+-- 原插件的“通断检测”（check / checkip / checktime）已合并进下方的看门狗：
+-- 选择“ping 检测”方式即等价于原通断检测，并额外支持阈值、冷却、指数退避等设置，
+-- 因此不再单独提供“通断检测”界面。
 watchdog = s:taboption("privacy",Flag, "watchdog", translate("看门狗（断线自动重连）"),
-	translate("启用后定时检测 vnt-cli 的连接状态，发现掉线时自动重启客户端，可解决 vnts 服务端重启后客户端卡在 Connecting、无法自动重连的问题"))
+	translate("启用后定时检测 vnt-cli 的连接状态，发现掉线时自动重启客户端，可解决 vnts 服务端重启后客户端卡在 Connecting、无法自动重连的问题<br>原版本的“通断检测”已并入本看门狗：选择“ping 检测”方式即可获得原有的 ping 检测能力，并额外支持连续失败次数、重启后冷却、指数退避、外网不可达时跳过等设置"))
 watchdog.rmempty = false
 
 wd_method = s:taboption("privacy",ListValue, "wd_method", translate("检测方式"),
-	translate("连接状态：读取 vnt-cli --info 的 Connection status，非 Connected 即视为掉线（推荐，最贴合服务端重启导致的掉线）<br>ping 检测：检测指定目标或虚拟网关是否可达<br>两者兼顾：任一异常即视为掉线"))
+	translate("连接状态：读取 vnt-cli --info 的 Connection status，非 Connected 即视为掉线（推荐，最贴合服务端重启导致的掉线）<br>ping 检测：ping 下方指定的目标，可填多个，只要有一个可达即视为正常（等价于原版“通断检测”，并升级了可调参数）<br>两者兼顾：任一异常即视为掉线"))
 wd_method:value("status", translate("连接状态"))
 wd_method:value("ping", translate("ping 检测"))
 wd_method:value("both", translate("两者兼顾"))
@@ -296,6 +283,31 @@ wd_target.datatype = "ip4addr"
 wd_target.rmempty = true
 wd_target:depends("wd_method", "ping")
 wd_target:depends("wd_method", "both")
+
+wd_ping_count = s:taboption("privacy",ListValue, "wd_ping_count", translate("ping 包数"),
+	translate("ping 检测方式下，每轮对每个目标发送的 ICMP 包数量"))
+for _, wdc in ipairs({1, 2, 3, 5}) do
+	wd_ping_count:value(wdc)
+end
+wd_ping_count.default = "2"
+wd_ping_count:depends("wd_method", "ping")
+wd_ping_count:depends("wd_method", "both")
+
+wd_ping_timeout = s:taboption("privacy",ListValue, "wd_ping_timeout", translate("ping 超时 (秒)"),
+	translate("ping 检测方式下，单次 ping 的最长等待时间"))
+for _, wdt in ipairs({2, 4, 6, 10}) do
+	wd_ping_timeout:value(wdt)
+end
+wd_ping_timeout.default = "4"
+wd_ping_timeout:depends("wd_method", "ping")
+wd_ping_timeout:depends("wd_method", "both")
+
+wd_ping_netcheck = s:taboption("privacy",Flag, "wd_ping_netcheck", translate("外网不可达时跳过重启"),
+	translate("开启后，ping 目标全部不可达时会先确认外网是否可达；若外网也不可达（多半是本机断网），则本轮跳过、不重启客户端，避免断网期间反复重启"))
+wd_ping_netcheck.rmempty = false
+wd_ping_netcheck.default = "1"
+wd_ping_netcheck:depends("wd_method", "ping")
+wd_ping_netcheck:depends("wd_method", "both")
 
 cmdmode = s:taboption("infos",ListValue, "cmdmode", translate(""))
 cmdmode:value("原版")
