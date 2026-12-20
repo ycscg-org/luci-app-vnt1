@@ -73,7 +73,7 @@ cp -f "$SRC/luasrc/model/cbi/vnt1.lua"     "$DST/luasrc/model/cbi/vnt1.lua"
 cp -f "$SRC/luasrc/model/cbi/vnt1_log.lua" "$DST/luasrc/model/cbi/vnt1_log.lua"
 cp -f "$SRC/luasrc/model/cbi/vnt1_log2.lua" "$DST/luasrc/model/cbi/vnt1_log2.lua"
 
-for v in other_dvalue other_upload vnt-cli_log vnt_all vnt_cmd vnt_info vnt_list vnt_route vnt_status vnts_log; do
+for v in vnt-cli_log vnt_all vnt_cmd vnt_info vnt_list vnt_route vnt_status vnts_log; do
 	cp -f "$SRC/luasrc/view/vnt1/$v.htm" "$DST/luasrc/view/vnt1/$v.htm"
 done
 

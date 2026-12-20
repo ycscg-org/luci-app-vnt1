@@ -98,7 +98,7 @@ cp -f "$SRC/luasrc/model/cbi/vnt1_log.lua" "$DATA/usr/lib/lua/luci/model/cbi/vnt
 cp -f "$SRC/luasrc/model/cbi/vnt1_log2.lua" "$DATA/usr/lib/lua/luci/model/cbi/vnt1_log2.lua"
 
 # ---- htm 视图（逐个显式列出，避免把编辑器临时文件带进包）----
-for v in other_dvalue other_upload vnt-cli_log vnt_all vnt_cmd vnt_info vnt_list vnt_route vnt_status vnts_log; do
+for v in vnt-cli_log vnt_all vnt_cmd vnt_info vnt_list vnt_route vnt_status vnts_log; do
 	cp -f "$SRC/luasrc/view/vnt1/$v.htm" "$DATA/usr/lib/lua/luci/view/vnt1/$v.htm"
 done
 

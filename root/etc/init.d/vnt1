@@ -5,8 +5,6 @@ START=99
 USE_PROCD=1
 size="$(df -k | awk '/\/overlay$/ {sub(/K$/, "", $4); print $4}')"
 [ -z "$size" ] && size="$(df -k /usr/bin | awk 'NR==2 {print $(NF-2) }')"
-curltest=`which curl`
-user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 
 get_tz() {
 	SET_TZ=""
@@ -20,6 +18,46 @@ get_tz() {
 	SET_TZ=$tz
 }
 
+# 探测本机 LAN 网段，输出形如 192.168.1.1/24
+# 优先读取 lan 接口当前实际地址；接口尚未就绪时退回 network.lan 的静态配置
+detect_lan_cidr() {
+	local dev ip netmask
+	dev="$(uci -q get network.lan.device)"
+	[ -z "$dev" ] && dev="$(uci -q get network.lan.ifname)"
+	[ -z "$dev" ] && dev="br-lan"
+	dev="${dev%% *}"
+	ip="$(ip -4 addr show dev "$dev" 2>/dev/null | awk '/inet /{print $2; exit}')"
+	if [ -n "$ip" ] ; then
+		echo "$ip"
+		return
+	fi
+	ip="$(uci -q get network.lan.ipaddr)"
+	netmask="$(uci -q get network.lan.netmask)"
+	if [ -n "$ip" ] && [ -n "$netmask" ] ; then
+		echo "$ip/$(echo "$netmask" | awk -F. '{c=0; for(i=1;i<=NF;i++){v=$i+0; while(v>0){c+=v%2; v=int(v/2)}} print c}')"
+	fi
+}
+
+# 读取“已安装包”的版本号（带 release）：
+#   opkg 系统（24.10 及更早）形如 1.2.16-10
+#   apk 系统（25.12 起）形如 1.2.16-r10
+# 依次查 opkg 的控制文件、opkg 的已安装数据库、apk 的已安装数据库；
+# 都查不到就输出空字符串（例如程序是手动拷进去的、或系统用了别的包管理器）。
+get_pkg_version() {
+	local pkg="$1" v=""
+	[ -z "$pkg" ] && return 0
+	if [ -f "/usr/lib/opkg/info/$pkg.control" ]; then
+		v="$(awk '/^Version:/{print $2; exit}' "/usr/lib/opkg/info/$pkg.control" 2>/dev/null)"
+	fi
+	if [ -z "$v" ] && [ -f /usr/lib/opkg/status ]; then
+		v="$(awk -v p="$pkg" '/^Package:/{cur=$2} /^Version:/{if (cur==p) {print $2; exit}}' /usr/lib/opkg/status 2>/dev/null)"
+	fi
+	if [ -z "$v" ] && [ -f /lib/apk/db/installed ]; then
+		v="$(awk -v p="$pkg" '/^P:/{cur=substr($0,3)} /^V:/{if (cur==p) {print substr($0,3); exit}}' /lib/apk/db/installed 2>/dev/null)"
+	fi
+	echo "$v"
+}
+
 start_vntcli() {
                 local cfg="$1"
 		local enabled
@@ -27,82 +65,23 @@ start_vntcli() {
 		[ "$enabled" = "1" ] || return 1
                 config_get clibin "$cfg" 'clibin'
                 if [ -z "$clibin" ] ;then
-                   clibin=/tmp/vnt-cli
+                   clibin=/usr/bin/vnt-cli
                 fi
                 echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : vnt-cli_${cpucore}开始启动" >>/tmp/vnt1-cli.log
+                selfver="$(get_pkg_version luci-app-vnt1)"
+                [ -n "$selfver" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 插件版本-${selfver} " >>/tmp/vnt1-cli.log
 		echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 若启动失败，请打开 状态 - 系统日志 找到vnt相关的字眼查看启动失败错误的原因" >>/tmp/vnt1-cli.log
                 [ -z "`opkg list-installed | grep kmod-tun`" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 未安装kmod-tun模块，	请确定安装好kmod-tun " >>/tmp/vnt1-cli.log 
-                path=$(dirname "$clibin")
-                if [ -f /tmp/vnt-cli ] && [ "${path:0:4}" != "/tmp" ] ;then
-		   mkdir -p $path
-                   chmod +x /tmp/vnt-cli
-                   echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 找到上传的程序/tmp/vnt-cli，替换为$clibin " >>/tmp/vnt1-cli.log
-                   upsize="$(du -k /tmp/vnt-cli | cut -f1)"
-                   result=$(expr $size - $upsize)
-                   if [ "$(($(/tmp/vnt-cli -h 2>&1 | wc -l)))" -gt 3 ] && [ "$result" -gt 500 ] ; then
-                     mv -f /tmp/vnt-cli "$clibin"
-                     else
-		     [ -z "$size" ] && [ "$(($(/tmp/vnt-cli -h 2>&1 | wc -l)))" -gt 3 ] && mv -f /tmp/vnt-cli "$clibin"
-                     echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 无法替换，上传的程序不完整或自定义路径的可用空间不足，当前空间剩余${size}kb" >>/tmp/vnt1-cli.log
-                   fi
-                fi
-                if [ ! -f "$clibin" ] && [ "$size" -lt 4000 ] && [ ! -z "$size" ] ; then
-                    echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 自定义程序路径的可用空间不足，当前可用空间剩余${size}kb,自动切换为内存/tmp/vnt-cli" >>/tmp/vnt1-cli.log
-                    sed -i "/clibin/c option clibin '/tmp/vnt-cli' " /etc/config/vnt1 
-                    clibin=/tmp/vnt-cli
-                fi
-		if [ "$($clibin -h 2>&1 | wc -l)" -lt 3 ] || [ ! -f "$clibin" ] ; then
-		 echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 未找到程序 $clibin 开始在线下载，下载较慢耐心等候" >>/tmp/vnt1-cli.log
-                 mkdir -p "$path"
-		if [ -z "$curltest" ] || [ ! -s "`which curl`" ] ; then
-       			tag="$( wget -T 5 -t 3 --user-agent "$user_agent" --max-redirect=0 --output-document=-  https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --quiet --output-document=-  https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --quiet --output-document=-  https://dl.cnqq.cloudns.ch/https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   		else
-       			tag="$( curl --connect-timeout 3 --user-agent "$user_agent"  https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( curl -k --connect-timeout 3 --user-agent "$user_agent" -s  https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( curl -Lk --connect-timeout 5 --user-agent "$user_agent" -s  https://dl.cnqq.cloudns.ch/https://api.github.com/repos/vnt-dev/vnt/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   		fi
-		[ -z "$tag" ] && tag="v1.2.16"
-		case "${cpucore}" in 
-             		"mipsle") url="mipsel-unknown-linux-musl"
-	     		;;
-	     		"mips") url="mips-unknown-linux-musl"
-	     		;;
-	    		 "x86_64") url="x86_64-unknown-linux-musl"
-	     		;;
-	    		 "i386") url="i686-unknown-linux-musl"
-	    		 ;;
-	     		"aarch64") url="aarch64-unknown-linux-musl"
-	     		;;
-	     		"armv7") url="armv7-unknown-linux-musleabi"
-	     		;;
-	     		"arm") url="arm-unknown-linux-musleabi"
-	     		;;
-	     	esac
-		for proxy in $proxys ; do
-	        	 curl -Lko /tmp/vnt1-cli.tar.gz "${proxy}https://github.com/vnt-dev/vnt/releases/download/${tag}/vnt-${url}-${tag}.tar.gz" || wget --no-check-certificate -O /tmp/vnt1-cli.tar.gz "${proxy}https://github.com/vnt-dev/vnt/releases/download/${tag}/vnt-${url}-${tag}.tar.gz"
-    			if [ "$?" = 0 ] ; then
-				tar -zxf /tmp/vnt1-cli.tar.gz -C $path
-				rm -f /tmp/vnt1-cli.tar.gz ${path}/vn-link-cli ${path}/README.md >/dev/null 2>&1
-				chmod +x "$clibin"
- 				if [ "$($clibin -h 2>&1 | wc -l)" -gt 3 ] ; then
-    					echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : ${clibin} 下载成功" >>/tmp/vnt1-cli.log
-					break
- 				else
-   					uci -q set vnt1.@vnt-cli[0].enabled=0
-   					uci commit vnt1
-   					echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : $clibin 下载失败，请手动下载上传程序,程序退出" >>/tmp/vnt1-cli.log
-   					return 1
- 				fi
-			else
-				echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : $clibin 下载失败，请手动下载上传程序,程序退出" >>/tmp/vnt1-cli.log
-			fi
-		done
-                fi
+		if [ ! -f "$clibin" ] || [ "$($clibin -h 2>&1 | wc -l)" -lt 3 ] ; then
+		 echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 未找到可用的程序 ${clibin}，请先安装 vnt-cli 软件包(opkg/apk)后再启动" >>/tmp/vnt1-cli.log
+                 uci -q set vnt1.@vnt-cli[0].enabled=0
+                 uci -q commit vnt1
+                 return 1
+		fi
                 chmod +x "$clibin"
                 ver="$($clibin -h 2>/dev/null | grep version | awk -F ':' '{print $2}' | tr -d ' \r')"
-                [ ! -z "$ver" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : ${clibin}当前版本号-${ver} " >>/tmp/vnt1-cli.log
+                pkgver="$(get_pkg_version vnt-cli)"
+                [ ! -z "$ver" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : ${clibin}当前版本号-${ver}${pkgver:+（安装包版本-${pkgver}）} " >>/tmp/vnt1-cli.log
                 # 启动时刷新页面读取版本号用的缓存：取到就写入，取不到就清掉遗留的旧缓存，
                 # 免得页面上的“当前版本”被一个空缓存长期占住
                 if [ -n "$ver" ]; then
@@ -117,6 +96,7 @@ start_vntcli() {
 		local peeradd desvice_name vntshost stunhost mapping disable_stats
 		local punch client_port key forward serverw vntdns allow_wg
 		local finger relay first_latency tunname passmode
+		local auto_lan auto_localadd auto_localadd_old
 		config_get token "$cfg" 'token'
                 config_get vntdns "$cfg" 'vntdns'
                 config_get desvice_id "$cfg" 'desvice_id'
@@ -129,6 +109,28 @@ start_vntcli() {
                 config_get passmode "$cfg" 'passmode'
                 config_get peeradd "$cfg" 'peeradd'
                 config_get localadd "$cfg" 'localadd'
+                # 自动填报本机 LAN 网段：默认开启，可在页面“自动填报本机LAN网段”关闭
+                auto_localadd=""
+                auto_localadd_old="$(uci -q get vnt1.@vnt-cli[0].auto_localadd)"
+                config_get_bool auto_lan "$cfg" 'auto_lan' '1'
+                if [ "$auto_lan" = "1" ] ; then
+                  auto_localadd="$(detect_lan_cidr)"
+                  if [ -z "$auto_localadd" ] ; then
+                    auto_localadd="$auto_localadd_old"
+                    echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 未能探测到本机LAN网段(接口尚未就绪)，沿用上次填报值：${auto_localadd:-无}" >>/tmp/vnt1-cli.log
+                  elif [ "$auto_localadd_old" != "$auto_localadd" ] ; then
+                    uci -q delete vnt1.@vnt-cli[0].auto_localadd
+                    uci -q set vnt1.@vnt-cli[0].auto_localadd="$auto_localadd"
+                    uci -q commit vnt1
+                    echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 已自动填报本机LAN网段：$auto_localadd" >>/tmp/vnt1-cli.log
+                  fi
+                else
+                  if [ -n "$auto_localadd_old" ] ; then
+                    uci -q delete vnt1.@vnt-cli[0].auto_localadd
+                    uci -q commit vnt1
+                    echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 已关闭自动填报，清除上次填报的LAN网段：$auto_localadd_old" >>/tmp/vnt1-cli.log
+                  fi
+                fi
 		config_get mode "$cfg" 'mode'
 		config_get ipaddr "$cfg" 'ipaddr'
 		config_get mtu "$cfg" 'mtu'
@@ -213,6 +215,10 @@ EOF
                    fi
                 fi
 
+                if [ ! -z "$auto_localadd" ] ; then
+                  procd_append_param command -o "$auto_localadd"
+                fi
+
                 if [ ! -z "$vntdns" ] ; then
                   if [[ "$(grep "list vntdns" /etc/config/vnt1 | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
                     procd_append_param command --dns "$vntdns"
@@ -245,8 +251,8 @@ EOF
 		[ -z "$tunname" ] || procd_append_param command --nic "$tunname"
                 [ -z "$local_dev" ] || procd_append_param command --local-dev "$local_dev"
 		[ "$punch" = "all" ] || procd_append_param command --punch "$punch"
-		[ "$passmode" != "off" ] && [ -n "$key" ] && procd_append_param command --model "$passmode"
-		[ "$passmode" != "off" ] && [ -n "$key" ] && procd_append_param command -w "$key"
+		[ -n "$passmode" ] && [ "$passmode" != "off" ] && [ -n "$key" ] && procd_append_param command --model "$passmode"
+		[ -n "$passmode" ] && [ "$passmode" != "off" ] && [ -n "$key" ] && procd_append_param command -w "$key"
                 [ "$allow_wg" = "0" ] || procd_append_param command --allow-wg
 		[ "$forward" = "0" ] || procd_append_param command --no-proxy
 		[ "$finger" = "0" ] || procd_append_param command --finger
@@ -255,7 +261,7 @@ EOF
 		[ "$first_latency" = "0" ] || procd_append_param command --first-latency
                 [ "$relay" = "转发" ] && procd_append_param command --use-channel relay
                 [ "$relay" = "P2P" ] && procd_append_param command --use-channel p2p
-                [ "$comp" != "OFF" ] && procd_append_param command --compressor "$comp"
+                [ -n "$comp" ] && [ "$comp" != "OFF" ] && procd_append_param command --compressor "$comp"
 
 		procd_set_param limits core="unlimited"
 		procd_set_param limits nofile="1000000 1000000"
@@ -384,80 +390,17 @@ start_vnts() {
 		echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 若启动失败，请打开 状态 - 系统日志 找到vnt相关的字眼查看启动失败错误的原因" >>/tmp/vnt1s.log
                 config_get vntsbin "$cfg" 'vntsbin'
                 if [ -z "$vntsbin" ] ;then
-                   vntsbin=/tmp/vnts
-                fi
-                if [ -f /tmp/vnts ] && [ "${path:0:4}" != "/tmp" ] ;then
-                   chmod +x /tmp/vnts
-                   echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 找到上传的程序/tmp/vnts，替换为$vntsbin " >>/tmp/vnt1s.log
-                   upsize="$(du -k /tmp/vnts | cut -f1)"
-                   result=$(expr $size - $upsize)
-                   if [ "$(($(/tmp/vnts -h 2>&1 | wc -l)))" -gt 3 ] && [ "$result" -gt 500 ] ; then
-                     mv -f /tmp/vnts "$vntsbin"
-                     else
-		     [ -z "$size" ] && [ "$(($(/tmp/vnts -h 2>&1 | wc -l)))" -gt 3 ]  && mv -f /tmp/vnts "$vntsbin"
-                     echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 无法替换，上传的程序不完整或自定义路径的可用空间不足，当前空间剩余${size}kb" >>/tmp/vnt1s.log
-                   fi
-                fi
-                if [ ! -f "$vntsbin" ] && [ "$size" -lt 10240 ] && [ ! -z "$size" ] ; then
-                    echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 自定义程序路径的可用空间不足，当前可用空间剩余${size}kb,自动切换为内存/tmp/vnts" >>/tmp/vnt1s.log
-                    uci -q set vnt1.@vnts[0].vntsbin=/tmp/vnts
-                    uci commit
-                    vntsbin=/tmp/vnts
+                   vntsbin=/usr/bin/vnts
                 fi
                 path=$(dirname "$vntsbin")
                 key_path="${path}/key"
                 log_path="${path}/log"
-		if [ "$($vntsbin -h 2>&1 | wc -l)" -lt 3 ] || [ ! -f "$vntsbin" ] ; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : ${vntsbin} 不存在，开始在线下载，下载较慢耐心等候..." >>/tmp/vnt1s.log
-                mkdir -p "$path"
-		if [ -z "$curltest" ] || [ ! -s "`which curl`" ] ; then
-       			tag="$( wget -T 5 -t 3 --user-agent "$user_agent" --max-redirect=0 --output-document=-  https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --quiet --output-document=-  https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --quiet --output-document=-  https://dl.cnqq.cloudns.ch/https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   		else
-       			tag="$( curl --connect-timeout 3 --user-agent "$user_agent"  https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( curl -k --connect-timeout 3 --user-agent "$user_agent" -s  https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       			[ -z "$tag" ] && tag="$( curl -Lk --connect-timeout 5 --user-agent "$user_agent" -s  https://dl.cnqq.cloudns.ch/https://api.github.com/repos/vnt-dev/vnts/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   		fi
-                [ -z "$tag" ] && tag=v1.2.12
-		case "${cpucore}" in 
-	           "mipsle")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-mipsel-unknown-linux-musl-${tag}.tar.gz"
-		   ;;
-	           "mips")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-mips-unknown-linux-musl-${tag}.tar.gz"
-	           ;;
-	           "x86_64")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-x86_64-unknown-linux-musl-${tag}.tar.gz"
-	           ;;
-	           "i386")  echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 不支持的架构,程序退出" >>/tmp/vnt1s.log
-                     return 1
-	           ;;
-	           "arm")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-arm-unknown-linux-musleabi-${tag}.tar.gz"
-	           ;;
-	           "armv7")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-armv7-unknown-linux-musleabi-${tag}.tar.gz"
-	           ;;
-	           "aarch64")  vntsurl="https://github.com/vnt-dev/vnts/releases/download/${tag}/vnts-aarch64-unknown-linux-musl-${tag}.tar.gz"
-	           ;;
-                esac
-		 for proxy in $proxys ; do
-			curl -Lko /tmp/vnt1s.tar.gz "${proxy}${vntsurl}" || wget --no-check-certificate -O /tmp/vnt1s.tar.gz "${proxy}${vntsurl}"
-		     if [ "$?" = 0 ] ; then
-                   	tar zxf /tmp/vnt1s.tar.gz -C /tmp/
-                   	chmod +x /tmp/vnts
-                   	rm -rf /tmp/vnt1s.tar.gz
-                  	if [ "$(($(/tmp/vnts -h 2>&1 | wc -l)))" -gt 3 ] ; then
-                    		echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : /tmp/vnts 下载成功" >>/tmp/vnt1s.log
-                    		mv -f /tmp/vnts "$vntsbin"
-				break
-                 	else
-                     		uci -q set vnt1.@vnts[0].enabled=0
-                     		uci commit vnt1
-                     		echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : $vntsbin 下载失败，请手动下载上传程序,程序退出" >>/tmp/vnt1s.log
-                     		return 1
-                  	fi
-		    else
-			echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : $vntsbin 下载失败，请手动下载上传程序,程序退出" >>/tmp/vnt1s.log
-		    fi
-		 done
-                fi
+		if [ ! -f "$vntsbin" ] || [ "$($vntsbin -h 2>&1 | wc -l)" -lt 3 ] ; then
+		 echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 未找到可用的程序 ${vntsbin}，请先安装 vnts 服务端软件包(opkg/apk)后再启动" >>/tmp/vnt1s.log
+                 uci -q set vnt1.@vnts[0].enabled=0
+                 uci -q commit vnt1
+                 return 1
+		fi
                chmod +x "$vntsbin"
                 ps | grep 'vnts' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
                 ps | grep 'vnts' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
@@ -597,7 +540,7 @@ stop_cli() {
 	        [ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
                 rm -rf /tmp/vnt1-cli_info /tmp/vnt1-cli_all /tmp/vnt1-cli_list /tmp/vnt1-cli_route
                 rm -rf /tmp/vnt1-cli.log /tmp/vnt1-cli*.log
-                rm -rf /tmp/vnt1new.tag /tmp/vnt1.tag
+                rm -rf /tmp/vnt1.tag
                 echo "$(date '+%Y-%m-%d %H:%M:%S') vnt-cli : 停止运行" >>/tmp/vnt1-cli.log
 }
 stop_vnts() {
@@ -607,7 +550,7 @@ stop_vnts() {
                 uci -q delete firewall.vntsweb
                 [ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
                 rm -rf /tmp/vnt1s.log /tmp/vnt1s*.log
-                rm -rf /tmp/vnt1snew.tag /tmp/vnt1s.tag
+                rm -rf /tmp/vnt1s.tag
                 echo "$(date '+%Y-%m-%d %H:%M:%S') vnts : 停止运行" >>/tmp/vnt1s.log
 }
 
@@ -659,11 +602,6 @@ start_service() {
            mipstype=$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit}') 
            [ "$mipstype" = "0" ] && cpucore="mips" || cpucore="mipsle"
         fi
-        proxys="https://github.moeyy.xyz/
-	https://gh.llkk.cc/
-	https://mirror.ghproxy.com/
-	https://ghproxy.net/
-	"
         #[ -z "`opkg list-installed | grep curl`" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt : 未安装curl，请确定安装好curl " >>/tmp/vnt1-cli.log 
         #[ -z "`opkg list-installed | grep luci-lib-fs`" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') vnt : 未安装luci-lib-fs，请确定安装好luci-lib-fs " >>/tmp/vnt1-cli.log 
 	config_foreach start_vntcli 'vnt-cli'

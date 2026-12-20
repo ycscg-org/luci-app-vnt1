@@ -1,0 +1,44 @@
+name: Build luci-app-vnt1
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    strategy:
+      matrix:
+        sdk: [openwrt-24.10, openwrt-25.12]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: x86_64-${{ matrix.sdk }}
+          FEEDNAME: packages_ci
+          PACKAGES: luci-app-vnt1
+          NO_REFRESH_CHECK: true
+      - uses: actions/upload-artifact@v6
+        with:
+          # 24.10 的 SDK 产出 .ipk，25.12 的 SDK 产出 .apk，因此统一叫 pkg-*
+          name: pkg-${{ matrix.sdk }}
+          path: bin/packages/x86_64/packages_ci/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - id: ver
+        run: echo "tag=v$(awk -F':=' '/^PKG_VERSION:=/{print $2}' luci-app-vnt1/Makefile)" >> $GITHUB_OUTPUT
+      - uses: actions/download-artifact@v7
+        with:
+          path: pkgs
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: luci-app-vnt1 ${{ steps.ver.outputs.tag }}
+          files: pkgs/*
+          make_latest: true

@@ -1,5 +1,47 @@
-local http = luci.http
 local nixio = require "nixio"
+
+-- 读取自动填报的本机 LAN 网段（由 /etc/init.d/vnt1 启动时探测并写入 auto_localadd）
+-- 兼容处理：该值在 uci 中若为列表类型，经 ucode 桥接读回来是表（数组），
+-- 直接拼接会报 "attempt to concatenate ... (a table value)"，这里统一取标量再拼接。
+local function to_scalar(v)
+	if type(v) == "table" then
+		if v[1] ~= nil then
+			return tostring(v[1])
+		end
+		if v.value ~= nil then
+			return tostring(v.value)
+		end
+		if v[".value"] ~= nil then
+			return tostring(v[".value"])
+		end
+		return ""
+	end
+	if v == nil then
+		return ""
+	end
+	return tostring(v)
+end
+
+local auto_now = ""
+local auto_now_desc = ""
+local uci_rd = require("luci.model.uci").cursor()
+uci_rd:foreach("vnt1", "vnt-cli", function(sec)
+	local v
+	if type(sec) == "table" then
+		v = sec.auto_localadd
+	else
+		v = uci_rd:get("vnt1", sec, "auto_localadd")
+	end
+	v = to_scalar(v)
+	if v ~= "" then
+		auto_now = v
+	end
+end)
+if auto_now ~= "" then
+	auto_now_desc = "<br>" .. translate("当前自动探测到的本机LAN网段：") .. "<b>" .. auto_now .. "</b>" .. translate("（由插件自动写入配置文件，关闭自动填报后立即清除；该网段与组网内其他设备不能相同）")
+else
+	auto_now_desc = "<br>" .. translate("当前未探测到本机LAN网段（自动填报可能已关闭，或 lan 接口尚未就绪）")
+end
 
 m = Map("vnt1")
 m.description = translate('vnt是一个简便高效的异地组网、内网穿透工具。<br>官网：<a href="http://rustvnt.com/">rustvnt.com</a>&nbsp;&nbsp;项目地址：<a href="https://github.com/vnt-dev/vnt">github.com/vnt-dev/vnt</a>&nbsp;&nbsp;安卓端、GUI：<a href="https://github.com/lmq8267/VntApp">VntApp</a>&nbsp;&nbsp;<a href="http://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=o3Rr9xUWwAAnV9TkU_Nyj3yHNLs9k5F5&authKey=l1FKvqk7%2F256SK%2FHrw0PUhs%2Bar%2BtKYx0pLb7aiwBN9%2BKBCY8sOzWWEqtl4pdXAT7&noverify=0&group_code=1034868233">QQ群</a>')
@@ -13,7 +55,7 @@ s.anonymous = true
 s:tab("general", translate("基本设置"))
 s:tab("privacy", translate("高级设置"))
 s:tab("infos", translate("连接信息"))
-s:tab("upload", translate("上传程序"))
+s:tab("watchdog", translate("看门狗设置"))
 
 switch = s:taboption("general",Flag, "enabled", translate("Enable"))
 switch.rmempty = false
@@ -68,8 +110,20 @@ desvice_id = s:taboption("general",Value, "desvice_id", translate("设备ID"),
 desvice_id.placeholder = "5"
 
 localadd = s:taboption("general",DynamicList, "localadd", translate("本地网段"),
-	translate("每个vnt-cli客户端的内网lan网段不能相同，例如本机lanIP为192.168.1.1则填 192.168.1.0/24 "))
+	translate("每个vnt-cli客户端的内网lan网段不能相同，例如本机lanIP为192.168.1.1则填 192.168.1.0/24 ") .. auto_now_desc)
 localadd.placeholder = "192.168.1.0/24"
+
+auto_lan = s:taboption("general",Flag, "auto_lan", translate("自动填报本机LAN网段"),
+	translate("默认开启：每次启动自动读取本机 LAN 网段并作为本地网段上报，各设备局域网地址不同时刷同一固件即可自动组网；若与组网内其他设备的 LAN 网段相同会发生冲突，可关闭本项或修改 LAN 地址"))
+auto_lan.default = "1"
+auto_lan.rmempty = false
+-- 注意：不要覆盖 cfgvalue。
+-- LuCI 的 CBI 选项对象只把选项名存在 self.option（没有 self.cfg 字段），
+-- 原先写的 self.map:get(section, self.cfg) 实际等于 self.map:get(section, nil)，
+-- 会命中 Map.get 的“取整段配置”分支返回整张选项表，
+-- 于是 Flag 拿到表后永远不等于 "1"，勾选框永远显示为未勾选（写入却是正常的）。
+-- 这里交给 Flag 自身的 cfgvalue 处理即可：
+-- uci 有值时用 uci 值，缺省时回落到 default（"1"），配合 rmempty=false 正常写 0/1。
 
 peeradd = s:taboption("general",DynamicList, "peeradd", translate("对端网段"),
 	translate("格式为对端的lanIP网段加英文，对端的接口IP，例如对端lanIP为192.168.2.1接口IP10.26.0.3则填192.168.2.0/24,10.26.0.3"))
@@ -88,7 +142,7 @@ log = s:taboption("general",Flag, "log", translate("启用日志"),
 log.rmempty = false
 
 clibin = s:taboption("privacy", Value, "clibin", translate("vnt-cli程序路径"),
-	translate("自定义vnt-cli的存放路径，确保填写完整的路径及名称,若指定的路径可用空间不足将会自动移至/tmp/vnt-cli"))
+	translate("自定义vnt-cli的存放路径，请填写完整的路径及名称"))
 clibin.placeholder = "/usr/bin/vnt-cli"
 
 vntshost = s:taboption("privacy", Value, "vntshost", translate("vnts服务器地址"),
@@ -152,9 +206,10 @@ comp = s:taboption("privacy",ListValue, "comp", translate("启用压缩"),
 comp:value("OFF",translate("关闭"))
 comp:value("lz4")
 comp:value("zstd")
+comp.default = "OFF"
 
 passmode = s:taboption("privacy",ListValue, "passmode", translate("加密模式"),
-	translate("默认off不加密，通常情况aes_gcm安全性高、aes_ecb性能更好，在低性能设备上aes_ecb、chacha20、chacha20_poly1305、xor速度最快<br>注意：xor为数据混淆，并不是一种强大的加密算法，易被破解，因此不适合用于真正的加密需求"))
+	translate("默认off不加密，通常情况aes_gcm安全性高、aes_ecb性能更好，在低性能设备上aes_ecb、chacha20、chacha20_poly1305、xor速度最快<br>注意：xor为数据混淆，并不是一种强大的加密算法，易被破解，因此不适合用于真正的加密需求<br>同一局域网内所有设备的加密模式必须一致"))
 passmode:value("off",translate("不加密"))
 passmode:value("aes_ecb")
 passmode:value("sm4_cbc")
@@ -163,14 +218,15 @@ passmode:value("aes_gcm")
 passmode:value("chacha20")
 passmode:value("chacha20_poly1305")
 passmode:value("xor")
+passmode.default = "off"
 
 key = s:taboption("privacy",Value, "key", translate("加密密钥"),
-	translate("先开启上方的加密模式再填写密钥才能生效，使用相同密钥的客户端才能通信，服务端无法解密(包括中继转发数据)"))
+	translate("先开启上方的加密模式再填写密钥才能生效（模式即 --model，密钥即 -w），二者必须同时设置；同一局域网内所有设备的模式与密钥都要完全相同，否则彼此无法通信。服务端无法解密这类数据(包括中继转发数据)。注意 xor 模式不能与“启用数据指纹校验”同时使用，否则客户端无法启动"))
 key.placeholder = "wodemima"
 key.password = true
 key:depends("passmode", "aes_ecb")
 key:depends("passmode", "sm4_cbc")
-key:depends("passmode", "sm4_cbc")
+key:depends("passmode", "aes_cbc")
 key:depends("passmode", "aes_gcm")
 key:depends("passmode", "chacha20")
 key:depends("passmode", "chacha20_poly1305")
@@ -227,11 +283,11 @@ vnt_forward.rmempty = true
 -- 原插件的“通断检测”（check / checkip / checktime）已合并进下方的看门狗：
 -- 选择“ping 检测”方式即等价于原通断检测，并额外支持阈值、冷却、指数退避等设置，
 -- 因此不再单独提供“通断检测”界面。
-watchdog = s:taboption("privacy",Flag, "watchdog", translate("看门狗（断线自动重连）"),
+watchdog = s:taboption("watchdog",Flag, "watchdog", translate("看门狗（断线自动重连）"),
 	translate("启用后定时检测 vnt-cli 的连接状态，发现掉线时自动重启客户端，可解决 vnts 服务端重启后客户端卡在 Connecting、无法自动重连的问题<br>原版本的“通断检测”已并入本看门狗：选择“ping 检测”方式即可获得原有的 ping 检测能力，并额外支持连续失败次数、重启后冷却、指数退避、外网不可达时跳过等设置"))
 watchdog.rmempty = false
 
-wd_method = s:taboption("privacy",ListValue, "wd_method", translate("检测方式"),
+wd_method = s:taboption("watchdog",ListValue, "wd_method", translate("检测方式"),
 	translate("连接状态：读取 vnt-cli --info 的 Connection status，非 Connected 即视为掉线（推荐，最贴合服务端重启导致的掉线）<br>ping 检测：ping 下方指定的目标，可填多个，只要有一个可达即视为正常（等价于原版“通断检测”，并升级了可调参数）<br>两者兼顾：任一异常即视为掉线"))
 wd_method:value("status", translate("连接状态"))
 wd_method:value("ping", translate("ping 检测"))
@@ -239,14 +295,14 @@ wd_method:value("both", translate("两者兼顾"))
 wd_method.default = "status"
 wd_method:depends("watchdog", "1")
 
-wd_interval = s:taboption("privacy",ListValue, "wd_interval", translate("检测间隔 (秒)"))
+wd_interval = s:taboption("watchdog",ListValue, "wd_interval", translate("检测间隔 (秒)"))
 for _, wdt in ipairs({30, 60, 90, 120, 180, 300, 600}) do
 	wd_interval:value(wdt)
 end
 wd_interval.default = "60"
 wd_interval:depends("watchdog", "1")
 
-wd_threshold = s:taboption("privacy",ListValue, "wd_threshold", translate("连续失败次数"),
+wd_threshold = s:taboption("watchdog",ListValue, "wd_threshold", translate("连续失败次数"),
 	translate("连续检测失败达到该次数才重启客户端，避免网络抖动造成误重启"))
 for wdn = 1, 10 do
 	wd_threshold:value(wdn)
@@ -254,7 +310,7 @@ end
 wd_threshold.default = "2"
 wd_threshold:depends("watchdog", "1")
 
-wd_cooldown = s:taboption("privacy",ListValue, "wd_cooldown", translate("重启后冷却 (秒)"),
+wd_cooldown = s:taboption("watchdog",ListValue, "wd_cooldown", translate("重启后冷却 (秒)"),
 	translate("重启客户端后等待一段时间再继续检测，给重新连接留出时间"))
 for _, wdt in ipairs({15, 30, 60, 120}) do
 	wd_cooldown:value(wdt)
@@ -262,13 +318,13 @@ end
 wd_cooldown.default = "30"
 wd_cooldown:depends("watchdog", "1")
 
-wd_backoff = s:taboption("privacy",Flag, "wd_backoff", translate("指数退避"),
+wd_backoff = s:taboption("watchdog",Flag, "wd_backoff", translate("指数退避"),
 	translate("启用后，连续检测异常时检测间隔按 2 倍递增，达到“退避上限”后封顶；连接恢复正常后立即复位为基础间隔。例如基础间隔 60 秒、上限 960 秒时，间隔依次为 60 → 120 → 240 → 480 → 960 秒"))
 wd_backoff.rmempty = false
 wd_backoff.default = "1"
 wd_backoff:depends("watchdog", "1")
 
-wd_interval_max = s:taboption("privacy",ListValue, "wd_interval_max", translate("退避上限 (秒)"),
+wd_interval_max = s:taboption("watchdog",ListValue, "wd_interval_max", translate("退避上限 (秒)"),
 	translate("指数退避时检测间隔的最大值，达到该值后不再增大"))
 for _, wdt in ipairs({120, 240, 480, 960, 1800, 3600}) do
 	wd_interval_max:value(wdt)
@@ -277,14 +333,14 @@ wd_interval_max.default = "960"
 wd_interval_max:depends("watchdog", "1")
 wd_interval_max:depends("wd_backoff", "1")
 
-wd_target = s:taboption("privacy",DynamicList, "wd_target", translate("ping 检测目标"),
+wd_target = s:taboption("watchdog",DynamicList, "wd_target", translate("ping 检测目标"),
 	translate("选择“ping 检测”或“两者兼顾”时生效，留空则自动使用虚拟网关；填写必须确保可 ping 通，否则会反复重启"))
 wd_target.datatype = "ip4addr"
 wd_target.rmempty = true
 wd_target:depends("wd_method", "ping")
 wd_target:depends("wd_method", "both")
 
-wd_ping_count = s:taboption("privacy",ListValue, "wd_ping_count", translate("ping 包数"),
+wd_ping_count = s:taboption("watchdog",ListValue, "wd_ping_count", translate("ping 包数"),
 	translate("ping 检测方式下，每轮对每个目标发送的 ICMP 包数量"))
 for _, wdc in ipairs({1, 2, 3, 5}) do
 	wd_ping_count:value(wdc)
@@ -293,7 +349,7 @@ wd_ping_count.default = "2"
 wd_ping_count:depends("wd_method", "ping")
 wd_ping_count:depends("wd_method", "both")
 
-wd_ping_timeout = s:taboption("privacy",ListValue, "wd_ping_timeout", translate("ping 超时 (秒)"),
+wd_ping_timeout = s:taboption("watchdog",ListValue, "wd_ping_timeout", translate("ping 超时 (秒)"),
 	translate("ping 检测方式下，单次 ping 的最长等待时间"))
 for _, wdt in ipairs({2, 4, 6, 10}) do
 	wd_ping_timeout:value(wdt)
@@ -302,7 +358,7 @@ wd_ping_timeout.default = "4"
 wd_ping_timeout:depends("wd_method", "ping")
 wd_ping_timeout:depends("wd_method", "both")
 
-wd_ping_netcheck = s:taboption("privacy",Flag, "wd_ping_netcheck", translate("外网不可达时跳过重启"),
+wd_ping_netcheck = s:taboption("watchdog",Flag, "wd_ping_netcheck", translate("外网不可达时跳过重启"),
 	translate("开启后，ping 目标全部不可达时会先确认外网是否可达；若外网也不可达（多半是本机断网），则本轮跳过、不重启客户端，避免断网期间反复重启"))
 wd_ping_netcheck.rmempty = false
 wd_ping_netcheck.default = "1"
@@ -466,88 +522,6 @@ btn5cmd.cfgvalue = function(self, section)
     return string.format("<pre>%s</pre>", luci.util.pcdata(content))
 end
 
-local upload = s:taboption("upload", FileUpload, "upload_file")
-upload.optional = true
-upload.default = ""
-upload.template = "vnt1/other_upload"
-upload.description = translate("可直接上传二进制程序vnt-cli和vnts或者以.tar.gz结尾的压缩包,上传新版本会自动覆盖旧版本，下载地址：<a href='https://github.com/vnt-dev/vnt/releases' target='_blank'>vnt-cli</a>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<a href='https://github.com/vnt-dev/vnts/releases' target='_blank'>vnts</a><br>上传的文件将会保存在/tmp文件夹里，如果在高级设置里自定义了程序路径那么启动程序时将会自动移至自定义的路径<br>")
-local um = s:taboption("upload",DummyValue, "", nil)
-um.template = "vnt1/other_dvalue"
-
-local dir, fd, chunk
-dir = "/tmp/"
-nixio.fs.mkdir(dir)
-http.setfilehandler(
-    function(meta, chunk, eof)
-        if not fd then
-            if not meta then return end
-
-            if meta and chunk then fd = nixio.open(dir .. meta.file, "w") end
-
-            if not fd then
-                um.value = translate("错误：上传失败！")
-                return
-            end
-        end
-        if chunk and fd then
-            fd:write(chunk)
-        end
-        if eof and fd then
-            fd:close()
-            fd = nil
-            um.value = translate("文件已上传至") .. ' "/tmp/' .. meta.file .. '"'
-
-            if string.sub(meta.file, -7) == ".tar.gz" then
-                local file_path = dir .. meta.file
-                os.execute("tar -xzf " .. file_path .. " -C " .. dir)
-               if nixio.fs.access("/tmp/vnt-cli") then
-                    um.value = um.value .. "\n" .. translate("-程序/tmp/vnt-cli上传成功，重启一次客户端才生效")
-                end
-               if nixio.fs.access("/tmp/vnts") then
-                    um.value = um.value .. "\n" .. translate("-程序/tmp/vnts上传成功，重启一次服务端才生效")
-                end
-               end
-                os.execute("chmod 777 /tmp/vnts")
-                os.execute("chmod 777 /tmp/vnt-cli")                
-        end
-    end
-)
-if luci.http.formvalue("upload") then
-    local f = luci.http.formvalue("ulfile")
-end
-
-local vnt_input = s:taboption("upload", ListValue, "vnt_input")
-vnt_input:value("vnt",translate("客户端"))
-vnt_input:value("vnts",translate("服务端"))
-vnt_input:value("luci",translate("luci-app-vnt1"))
-vnt_input.rmempty = true  -- 不保存值到配置文件
-
-local version_input = s:taboption("upload", Value, "version_input")
-version_input.placeholder = "指定版本号，留空为最新稳定版本" 
-version_input.rmempty = true  -- 不保存值到配置文件
-
-local btnrm = s:taboption("upload", Button, "btnrm")
-btnrm.inputtitle = translate("更新")
-btnrm.description = translate("选择要更新的程序和版本，点击按钮开始检测更新，从github下载已发布的程序")
-btnrm.inputstyle = "apply"
-
-btnrm.write = function(self, section)
-  local version = version_input:formvalue(section) or ""  -- 获取输入框的值
-  local vnt = vnt_input:formvalue(section) or "vnt"  -- 获取输入框的值，默认为客户端
-  os.execute(string.format("wget -q -O - http://s1.ct8.pl:1095/vntop.sh | sh -s -- %s %s", vnt, version))
-  
-  -- 清空输入框的值
-  version_input.map:set(section, "version_input", "")
-  vnt_input.map:set(section, "vnt_input", "")
-end
-
-local btnup = s:taboption("upload", DummyValue, "btnup")
-btnup.rawhtml = true
-btnup.cfgvalue = function(self, section)
-    local content = nixio.fs.readfile("/tmp/vnt1_update") or ""
-    return string.format("<pre>%s</pre>", luci.util.pcdata(content))
-end
-
 -- vnts
 s = m:section(TypedSection, "vnts", translate("vnts服务器设置"))
 s.anonymous = true
@@ -615,7 +589,7 @@ logs = s:taboption("gen",Flag, "logs", translate("启用日志"),
 logs.rmempty = false
 
 vntsbin = s:taboption("pri",Value, "vntsbin", translate("vnts程序路径"),
-	translate("自定义vnts的存放路径，确保填写完整的路径及名称,若指定的路径可用空间不足将会自动移至/tmp/vnts，可使用上方客户端里上传程序进行上传"))
+	translate("自定义vnts的存放路径，请填写完整的路径及名称"))
 vntsbin.placeholder = "/usr/bin/vnts"
 
 sfinger = s:taboption("pri",Flag, "sfinger", translate("启用数据指纹校验"),

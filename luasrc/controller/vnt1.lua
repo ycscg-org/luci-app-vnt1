@@ -9,6 +9,11 @@ module("luci.controller.vnt1", package.seeall)
 --   或程序还在下载），写进缓存的空值就会被永久当成有效值，页面上的“当前版本”
 --   再也刷新不出来。这里改为按“内容是不是版本号”判断；取不到值时清掉缓存，
 --   下一轮重新探测，避免落在一个空值上。
+--   现在缓存进一步记成“版本|程序路径|程序身份(大小,mtime)”：
+--     · 探测顺序是“正在运行的程序(/proc/<pid>/exe) -> 配置里的路径 -> 默认路径”，
+--       所以页面显示的是设备上真正在跑的那一份，而不是配置里写的路径；
+--     · 缓存只在程序路径与身份都对得上时才复用，程序被换成别的构建、或被
+--       /tmp 里的旧副本覆盖后，缓存立即失效并重新探测，不会再长期显示旧版本号。
 ----------------------------------------------------------------------------
 
 -- 去空白并校验；只接受形如 1.2.16 / v1.2.16 的版本号，空值和“？”等占位符返回 nil
@@ -21,20 +26,71 @@ local function clean_ver(v)
 	return v
 end
 
--- 读取版本缓存文件，内容确实是个版本号才返回，否则视为无缓存
+-- 把路径里可能干扰 shell 拼接的字符挡掉；不合法就返回 nil（视为该候选不可用）
+local function safe_bin(p)
+	p = tostring(p or ""):gsub("%s", "")
+	if p == "" or not p:match("^/") then return nil end
+	if p:match("['\"`$;&|<>()[%]]") then return nil end
+	return p
+end
+
+-- 程序身份：大小+mtime。缓存里记的是"哪个文件的哪个版本"，
+-- 文件被替换（重装、被旧副本覆盖）后身份必变，缓存随之失效，
+-- 页面就不会再被一个对不上号的旧版本值长期占住。
+local function bin_ident(path)
+	path = safe_bin(path)
+	if not path then return nil end
+	local nixio = require "nixio"
+	local st = nixio.fs.stat(path)
+	if type(st) == "table" and st.size then
+		return tostring(st.size) .. "," .. tostring(st.mtime or "-")
+	end
+	-- nixio 取不到时退到 stat(1)，再退到只看大小（busybox 一定有 wc）
+	local sys = require "luci.sys"
+	local out = sys.exec("stat -c '%s,%Y' '" .. path .. "' 2>/dev/null") or ""
+	out = out:gsub("%s", "")
+	if out:match("^%d+,%d") then return out end
+	out = sys.exec("wc -c < '" .. path .. "' 2>/dev/null") or ""
+	out = out:gsub("%s", "")
+	if out:match("^%d+$") then return "s" .. out end
+	return nil
+end
+
+-- 正在运行的那个程序的真实路径：从 /proc/<pid>/exe 解析出来。
+-- 页面上显示的必须是设备上真正在跑的那一份，而不是配置里写的路径——
+-- 例如配置写 /usr/bin/vnt-cli、实际跑着 /tmp/vnt-cli 里的旧副本时，
+-- 只有这个路径能看出来。
+local function run_bin(pname)
+	pname = tostring(pname or ""):gsub("[^%w%._%-]", "")
+	if pname == "" then return nil end
+	local sys = require "luci.sys"
+	local nixio = require "nixio"
+	local pid = (sys.exec("pidof " .. pname .. " 2>/dev/null") or ""):match("%d+")
+	if not pid then return nil end
+	local out = safe_bin(sys.exec("readlink -f /proc/" .. pid .. "/exe 2>/dev/null"))
+	if out and nixio.fs.access(out) then return out end
+	return nil
+end
+
+-- 读取版本缓存：内容为"版本|程序路径|程序身份"，三项齐全才算有效缓存；
+-- 只有版本号的旧格式、以及空值，一律当作无缓存，交给下一轮重新探测。
 local function read_ver_cache(path)
 	local f = io.open(path, "r")
 	if not f then return nil end
-	local c = f:read("*all")
+	local c = f:read("*all") or ""
 	f:close()
-	return clean_ver(c)
+	local v, b, i = c:match("^(%S+)|(%S*)|(%S*)")
+	if not v or not b or b == "" or not i or i == "" then return nil end
+	v = clean_ver(v)
+	if not v then return nil end
+	return { ver = v, bin = b, ident = i }
 end
 
 -- 探测某个二进制的版本号；flags 由调用方指定尝试顺序（客户端用 -h，服务端用 -V）
 local function probe_ver(bin, flags)
 	local sys = require "luci.sys"
-	bin = tostring(bin or ""):gsub("%s", ""):gsub("['\"`$;&|]", "")
-	if bin == "" then return nil end
+	bin = safe_bin(bin)
+	if not bin then return nil end
 	-- 二进制不存在或无执行权限时直接放弃，不产生空缓存
 	if sys.call("test -x '" .. bin .. "'") ~= 0 then return nil end
 	for _, flag in ipairs(flags) do
@@ -66,24 +122,93 @@ local function probe_ver(bin, flags)
 	return nil
 end
 
--- 取版本号：缓存有效就直接用，否则重新探测；探测不到清掉缓存并返回“未知”
-local function get_ver(cache, bin, flags, altbins)
+-- 取版本号：
+--   1) 缓存里记的"程序路径+身份"与现在第一个要探测的程序对得上 -> 直接用缓存；
+--   2) 否则按"正在运行的程序 -> 配置里的路径 -> 常见默认路径"顺序重新探测，
+--      结果连程序身份一起写回缓存（下一次就不用再执行程序了）；
+--   3) 都探测不到就清掉缓存并返回"未知"。
+local function get_ver(cache, pname, bin, flags, altbins)
 	local sys = require "luci.sys"
-	local v = read_ver_cache(cache)
-	if v then return v end
-	local cands = { bin }
-	for _, b in ipairs(altbins or {}) do
-		table.insert(cands, b)
+	local cands = {}
+	local function push(p)
+		p = safe_bin(p)
+		if not p then return end
+		for _, x in ipairs(cands) do if x == p then return end end
+		table.insert(cands, p)
+	end
+	push(run_bin(pname))
+	push(bin)
+	for _, b in ipairs(altbins or {}) do push(b) end
+	local c = read_ver_cache(cache)
+	if c and cands[1] and c.bin == cands[1] then
+		local id = bin_ident(cands[1])
+		if id and id == c.ident then return c.ver end
 	end
 	for _, b in ipairs(cands) do
-		v = probe_ver(b, flags)
+		local v = probe_ver(b, flags)
 		if v then
-			sys.call("printf '%s' '" .. v .. "' > " .. cache)
+			local id = bin_ident(b)
+			if id then
+				sys.call("printf '%s' '" .. v .. "|" .. b .. "|" .. id .. "' > " .. cache)
+			else
+				sys.call("rm -f '" .. cache .. "'")
+			end
 			return v
 		end
 	end
-	sys.call("rm -f " .. cache)
+	sys.call("rm -f '" .. cache .. "'")
 	return "未知"
+end
+
+-- 读取“已安装包”的版本号（带 release），这与二进制自己报的版本号不是一回事：
+--   opkg 系统（24.10 及更早）形如 1.2.16-10
+--   apk 系统（25.12 起）形如 1.2.16-r10
+-- 依次查三处：
+--   1) /usr/lib/opkg/info/<包名>.control —— opkg 安装时保留的控制文件
+--   2) /usr/lib/opkg/status             —— opkg 的已安装数据库（包名与版本各占一行）
+--   3) /lib/apk/db/installed            —— apk 的已安装数据库（P: 包名 / V: 版本）
+-- 都查不到就返回 nil（例如程序是手动拷进去的、或系统用了别的包管理器）。
+local function get_pkg_ver(pkg)
+	if not pkg then return nil end
+	pkg = tostring(pkg):gsub("[^%w%._%-]", "")
+	if pkg == "" then return nil end
+	local f, c
+
+	f = io.open("/usr/lib/opkg/info/" .. pkg .. ".control", "r")
+	if f then
+		c = f:read("*all") or ""
+		f:close()
+		local m = c:match("Version:%s*([^%s\r\n]+)")
+		if m and m ~= "" then return m end
+	end
+
+	f = io.open("/usr/lib/opkg/status", "r")
+	if f then
+		c = f:read("*all") or ""
+		f:close()
+		local cur
+		for line in c:gmatch("[^\r\n]+") do
+			local n = line:match("^Package:%s*(%S+)")
+			if n then cur = n end
+			local v = line:match("^Version:%s*(%S+)")
+			if v and cur == pkg then return v end
+		end
+	end
+
+	f = io.open("/lib/apk/db/installed", "r")
+	if f then
+		c = f:read("*all") or ""
+		f:close()
+		local cur
+		for line in c:gmatch("[^\r\n]+") do
+			local n = line:match("^P:(%S+)")
+			if n then cur = n end
+			local v = line:match("^V:(%S+)")
+			if v and cur == pkg then return v end
+		end
+	end
+
+	return nil
 end
 
 function index()
@@ -118,6 +243,65 @@ function act_status()
 	e.crunning = luci.sys.call("pgrep vnt-cli >/dev/null") == 0
 	e.srunning = luci.sys.call("pgrep vnts >/dev/null") == 0
 	e.wdrunning = luci.sys.call("pgrep -f vnt1-watchdog >/dev/null") == 0
+	-- 本机上报的网段被服务端忽略(与组网内其他节点网段冲突，或被管理员在后台停用)时，
+	-- 在页面上给出提示：数据取自 vnt-cli --info 的 "Ignored subnets" 行。
+	-- 该行只有打过子网补丁的客户端才会输出；输出形如 192.168.1.0/24 [10.26.0.5]，
+	-- 方括号内是占用同一网段的对端虚拟IP(管理员手动停用时没有)。
+	-- 页面上每 3 秒轮询一次本接口，这里加 30 秒文件缓存，避免频繁执行命令。
+	e.ignored = ""
+	if e.crunning then
+		local bin = uci:get_first("vnt1", "vnt-cli", "clibin")
+		bin = bin and tostring(bin) or ""
+		bin = bin:gsub("[^%w%._/%-]", "")
+		-- clibin 未配置时回落到默认路径，否则永远读不到冲突状态；
+		-- 程序在内存里运行(/tmp/vnt-cli)时优先用实际在跑的那个。
+		if bin == "" then
+			bin = "/usr/bin/vnt-cli"
+		end
+		if not nixio.fs.access(bin) and nixio.fs.access("/tmp/vnt-cli") then
+			bin = "/tmp/vnt-cli"
+		end
+		if bin ~= "" and nixio.fs.access(bin) then
+			local cache = "/tmp/vnt1_ignored.cache"
+			local now = os.time()
+			local hit = false
+			local cached = nixio.fs.readfile(cache)
+			if cached then
+				local t, v = cached:match("^(%d+)|(.*)$")
+				if t and tonumber(t) and now - tonumber(t) < 30 then
+					e.ignored = v or ""
+					hit = true
+				end
+			end
+			if not hit then
+				local out
+				if luci.sys.call("command -v timeout >/dev/null 2>&1") == 0 then
+					out = luci.sys.exec("timeout 3 '" .. bin .. "' --info 2>&1")
+				else
+					out = luci.sys.exec("'" .. bin .. "' --info 2>&1")
+				end
+				out = out or ""
+				-- 去掉终端颜色转义，避免污染匹配结果
+				out = out:gsub("\27%[[%d;]*m", "")
+				e.ignored = out:match("[Ii]gnored subnets:%s*([^\r\n]*)") or ""
+				e.ignored = e.ignored:gsub("^%s+", ""):gsub("%s+$", "")
+				-- 兜底：客户端若是不输出该行的较早版本，运行日志里仍会记录同一条信息
+				--（需要在插件里打开“日志”开关）。取日志末尾最近一条，不误取更早的记录。
+				if e.ignored == "" then
+					local logtxt = luci.sys.exec("tail -c 4096 /tmp/vnt1-cli.log 2>/dev/null") or ""
+					local last = nil
+					for item in logtxt:gmatch("服务端已忽略：%[([^%]]*)%]") do
+						last = item
+					end
+					if last and last ~= "" then
+						last = last:gsub('"', ""):gsub("'", "")
+						e.ignored = last:gsub("^%s+", ""):gsub("%s+$", "")
+					end
+				end
+				nixio.fs.writefile(cache, now .. "|" .. e.ignored)
+			end
+		end
+	end
 	local tagfile = io.open("/tmp/vnt1_time", "r")
         if tagfile then
 	local tagcontent = tagfile:read("*all")
@@ -156,14 +340,27 @@ function act_status()
         local command6 = io.popen("test ! -z `pidof vnts` && (cat /proc/$(pidof vnts | awk '{print $NF}')/status | grep -w VmRSS | awk '{printf \"%.2f MB\", $2/1024}')")
 	e.vntsram = command6:read("*all")
 	command6:close()
-	e.vnttag = get_ver("/tmp/vnt1.tag", uci:get_first("vnt1", "vnt-cli", "clibin"), {"-h", "--version", "-V"}, {"/usr/bin/vnt-cli", "/tmp/vnt-cli"})
-        local command8 = io.popen("([ -s /tmp/vnt1new.tag ] && cat /tmp/vnt1new.tag ) || ( curl -L -k -s --connect-timeout 3 --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36' https://api.github.com/repos/vnt-dev/vnt/releases/latest | grep tag_name | sed 's/[^0-9.]*//g' >/tmp/vnt1new.tag && cat /tmp/vnt1new.tag )")
-	e.vntnewtag = command8:read("*all")
-	command8:close()
-	e.vntstag = get_ver("/tmp/vnt1s.tag", uci:get_first("vnt1", "vnts", "vntsbin"), {"-V", "--version", "-h"}, {"/usr/bin/vnts", "/tmp/vnts"})
-        local command0 = io.popen("([ -s /tmp/vnt1snew.tag ] && cat /tmp/vnt1snew.tag ) || ( curl -L -k -s --connect-timeout 3 --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36' https://api.github.com/repos/vnt-dev/vnts/releases/latest | grep tag_name | sed 's/[^0-9.]*//g' >/tmp/vnt1snew.tag ; cat /tmp/vnt1snew.tag )")
-	e.vntsnewtag = command0:read("*all")
-	command0:close()
+	-- 插件自身的版本号(带 release)：opkg 为 1.2.16-10、apk 为 1.2.16-r10。
+	-- 插件版本与 vnt-cli / 服务端的版本各自独立，这里给的是“插件包”的版本。
+	e.selfver = get_pkg_ver("luci-app-vnt1") or ""
+	-- 已安装的 vnt-cli 包版本(带 release)：二进制自己报的版本号里没有 release，
+	-- 从包数据库取，页面上与“当前版本”并排显示，便于区分装的是哪一个修订包。
+	e.vntpkg = get_pkg_ver("vnt-cli") or ""
+	e.vnttag = get_ver("/tmp/vnt1.tag", "vnt-cli", uci:get_first("vnt1", "vnt-cli", "clibin"), {"-h", "--version", "-V"}, {"/usr/bin/vnt-cli"})
+	-- 正在运行的那一份程序的实际路径，以及"装的是哪个包、跑的是哪个版本"是否一致。
+	-- 装了新包但设备上仍跑着旧程序时（打进去的二进制没按新源码重新编译、或者配置路径
+	-- 被 /tmp 里的旧副本覆盖），只看"安装包版本"会误以为程序也升级了，这里直接点出来。
+	e.vntrunbin = e.crunning and (run_bin("vnt-cli") or "") or ""
+	e.vntverwarn = ""
+	if e.crunning and e.vntpkg ~= "" and e.vnttag ~= "" and e.vnttag ~= "未知" then
+		local pkgbase = e.vntpkg:match("^([%w%.]+)")
+		if pkgbase and pkgbase ~= e.vnttag then
+			e.vntverwarn = "运行中的程序版本 " .. e.vnttag .. " 与安装包版本 " .. e.vntpkg
+				.. " 不一致（当前运行 " .. (e.vntrunbin ~= "" and e.vntrunbin or "路径未知")
+				.. "）：通常是打包用的二进制没有按新源码重新编译，或该路径被旧副本覆盖"
+		end
+	end
+	e.vntstag = get_ver("/tmp/vnt1s.tag", "vnts", uci:get_first("vnt1", "vnts", "vntsbin"), {"-V", "--version", "-h"}, {"/usr/bin/vnts"})
 
 	luci.http.prepare_content("application/json")
 	luci.http.write_json(e)
@@ -210,6 +407,7 @@ function vnt_info()
   info = info:gsub("Relay server", "服务器地址")
   info = info:gsub("Public ips", "外网IP")
   info = info:gsub("Local addr", "WAN口IP")
+  info = info:gsub("Ignored subnets", "<font color='#FF0000'><em><b><br>冲突子网(服务端已忽略)：</em></b></font>")
 
   luci.http.prepare_content("application/json")
   luci.http.write_json({ info = info })
